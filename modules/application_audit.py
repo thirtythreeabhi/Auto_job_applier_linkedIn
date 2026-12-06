@@ -38,6 +38,19 @@ def _parse_time(value):
         return None
 
 
+_RETRYABLE_SKIP_PREFIXES = (
+    'Easy Apply control not found for the selected job',
+    'The AI answer was rejected', 'The AI skill summary was rejected',
+    'The AI narrative proposal was rejected', 'The AI choice was rejected',
+    'The AI checkbox proposal was rejected', 'Could not verify selected LinkedIn location value',
+    'Could not verify the city entered in LinkedIn location',
+    'No unambiguous option for required choice',
+    'A bot-entered value changed after validation', 'Current page has browser validation errors',
+    'The form did not advance', 'Could not verify the entered answer',
+    'Could not find an unambiguous resume upload input',
+)
+
+
 def _missing_answer_question(reason):
     reason = str(reason or '')
     prefix = next((item for item in _MISSING_ANSWER_PREFIXES if reason.startswith(item)), None)
@@ -104,6 +117,16 @@ def previous_attempt_reasons(path=AUDIT_PATH, registry=None, *, max_error_attemp
             if errors >= max_error_attempts:
                 blocked[job_id] = 'PREVIOUS_ATTEMPT'
         elif status == 'skip':
+            if reason.startswith(_RETRYABLE_SKIP_PREFIXES):
+                # Transient page/AI problems must not blacklist a job forever;
+                # retry until the normal error-attempt limit is reached.
+                transient = sum(
+                    str(row.get('status', '')).casefold() == 'skip' and
+                    str(row.get('result') or '').startswith(_RETRYABLE_SKIP_PREFIXES)
+                    for row in history)
+                if transient >= max_error_attempts:
+                    blocked[job_id] = 'PREVIOUS_ATTEMPT'
+                continue
             question = _missing_answer_question(reason)
             if question is None:
                 blocked[job_id] = 'PREVIOUS_ATTEMPT'

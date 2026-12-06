@@ -43,7 +43,8 @@ ALIASES = {
 _RELEVANT_HEADINGS = ("education", "professional experience", "technical skills",
                       "major professional projects", "personal projects",
                       "job search preferences", "experience limitations",
-                      "information that is not yet confirmed")
+                      "information that is not yet confirmed",
+                      "standard application answers", "subsequent user confirmations")
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9+#.]+", " ", str(text).casefold()).strip()
 
@@ -73,7 +74,13 @@ def parse_candidate_context(markdown: str, confirmations=None) -> CandidateConte
                            not any(name in section.casefold() for name in _RELEVANT_HEADINGS)):
             continue
         line = raw.strip()
-        if not line or line.startswith("|") or line.startswith("---"):
+        if line.startswith("|"):
+            # Keep confirmed-skill table rows ("| Python | 1 year |"); drop headers/separators.
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) < 2 or set(line) <= set("|-: ") or cells[0].casefold() in {"technology", "question"}:
+                continue
+            line = f"{cells[0]}: {cells[1]}"
+        elif not line or line.startswith("---"):
             continue
         if line.startswith("### "):
             line = line[4:].strip() + ":"
@@ -102,7 +109,8 @@ def parse_candidate_context(markdown: str, confirmations=None) -> CandidateConte
     # Registry entries marked verified are subsequent explicit user confirmations.
     # Keep only job-relevant professional keys; never expose personal/contact values.
     allowed = {"total_experience_years", "nodejs_experience_years", "postgresql_experience_years",
-               "additional_experience_months", "current_employer", "current_role",
+               "additional_experience_months", "python_experience_years", "fullstack_experience_years",
+               "reactjs_experience_years", "generative_ai_experience_years", "current_employer", "current_role",
                "education_degree", "graduation_year", "technical_skill_summary"}
     for record in confirmations or ():
         if not isinstance(record, dict) or record.get("verification_status") != "verified":

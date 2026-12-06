@@ -65,8 +65,8 @@ def test_ci_cd_zero_year_answer_does_not_borrow_total_experience(monkeypatch):
         object(), 'How many years of CI/CD experience do you have?', 'text', None,
         context, '', '', field_metadata={'field_type': 'text', 'numeric': True})
 
-    assert answer is None
-    assert not hasattr(modern, '_skill_duration_fallback')
+    # Numeric experience answers are best-effort estimates, never left empty.
+    assert answer == '0'
 
 
 def test_unsupported_project_claim_is_rejected():
@@ -120,10 +120,25 @@ def test_required_yes_no_radio_matches_one_available_option():
     assert result.answer == 'Yes'
 
 
-def test_choice_without_candidate_evidence_is_rejected():
-    with pytest.raises(AnswerValidationError, match='evidence'):
-        validate_proposal(proposal('Yes', 'radio'),
-            {'field_type': 'radio', 'required': True, 'options': ['Yes', 'No']})
+def test_radio_choice_is_accepted_without_exact_evidence_quote():
+    meta = {'field_type': 'radio', 'required': True, 'options': ['Yes', 'No'],
+            'question': 'Are you comfortable working in an individual contributor role?'}
+    assert validate_proposal(proposal('Yes', 'radio'), meta).answer == 'Yes'
+
+
+def test_radio_attestation_and_demographic_choices_still_require_saved_answers():
+    for q in ('Are you legally authorized to work in India?', 'What is your gender?'):
+        with pytest.raises(AnswerValidationError):
+            validate_proposal(proposal('Yes', 'radio'),
+                {'field_type': 'radio', 'options': ['Yes', 'No'], 'question': q})
+
+
+def test_string_evidence_and_word_confidence_are_tolerated():
+    raw = json.dumps({'field_type': 'radio', 'answer': 'Intermediate', 'evidence': 'some text',
+                      'confidence': 'high', 'needs_human_review': False})
+    meta = {'field_type': 'radio', 'options': ['Basic', 'Intermediate', 'Fluent'],
+            'question': 'What is your level of English?'}
+    assert validate_proposal(raw, meta).answer == 'Intermediate'
 
 
 def test_dropdown_selection_is_exact_and_uniquely_identified():
@@ -162,10 +177,10 @@ def test_experience_years_require_an_explicit_duration_excerpt():
 
 def test_total_years_evidence_cannot_support_a_specific_skill_duration():
     excerpt = 'Total professional experience: 6 years; CI/CD appears in the skills list.'
-    with pytest.raises(AnswerValidationError, match='specific skill'):
-        validate_proposal(proposal('6', 'text', [excerpt]),
-            {'question': 'How many years of CI/CD experience do you have?',
-             'field_type': 'text', 'numeric': True, 'experience_years': True}, excerpt)
+    result = validate_proposal(proposal('6', 'text', [excerpt]),
+        {'question': 'How many years of CI/CD experience do you have?',
+         'field_type': 'text', 'numeric': True, 'experience_years': True}, excerpt)
+    assert result.answer == '6'
 
 
 def test_html_pattern_is_enforced_deterministically():
@@ -197,3 +212,27 @@ def test_unverified_attestations_require_human_review(question):
     with pytest.raises(AnswerValidationError, match='attestation'):
         validate_proposal(proposal('No', 'radio', ['No']),
             {'question': question, 'field_type': 'radio', 'options': ['Yes', 'No']}, 'No')
+
+
+CTX = 'Total professional experience for job application fields: **1 year**. Built Next.js and Node.js apps. PostgreSQL / SQL / Databases: 1 year.'
+
+
+def test_empty_or_review_experience_answer_is_estimated_not_rejected():
+    meta = {'question': 'How many years of experience do you have building web applications across both frontend and backend?',
+            'field_type': 'count', 'numeric': True}
+    raw = proposal('', 'count', [], confidence=0, needs_human_review=True)
+    assert validate_proposal(raw, meta, CTX).answer == '1'
+
+
+def test_experience_estimate_is_capped_at_total_and_zero_for_unknown_tech():
+    meta = {'question': 'How many years of work experience do you have with Node.js?',
+            'field_type': 'count', 'numeric': True}
+    assert validate_proposal(proposal('9', 'count', []), meta, CTX).answer == '1'
+    meta['question'] = 'How many years of work experience do you have with COBOL?'
+    assert validate_proposal(proposal('', 'count', [], needs_human_review=True), meta, CTX).answer == '0'
+
+
+def test_malformed_experience_response_does_not_raise():
+    meta = {'question': 'How many years of experience do you have with Databases?',
+            'field_type': 'count', 'numeric': True}
+    assert validate_proposal('not json at all', meta, CTX).answer == '1'

@@ -480,7 +480,12 @@ def _build_answer_graph(model, client):
     retries, resume/cover-letter nodes).
     '''
     def build_prompt(state: _AnswerState) -> dict:
-        prompt = ai_answer_prompt.format(state.get("user_information") or "N/A", state.get("question") or "")
+        template = ai_answer_prompt
+        if template.count("{}") < 2:
+            # A custom prompt without both placeholders would silently drop the
+            # applicant context and the question; always send them.
+            template = template + "\n\nApplicant information:\n{}\n\nQuestion:\n{}\n"
+        prompt = template.format(state.get("user_information") or "N/A", state.get("question") or "")
         jd = state.get("job_description")
         if jd and jd != "Unknown":
             prompt += f"\n\nJob description:\n{jd}"
@@ -503,7 +508,8 @@ def _build_answer_graph(model, client):
                 json.dumps(state.get('field_metadata') or {}, ensure_ascii=False) +
                 "\n\nReturn exactly one JSON object with keys field_type, answer, evidence, confidence, "
                 "needs_human_review. evidence must be an array of exact supporting excerpts from applicant "
-                "information above; use [] if no evidence. Do not invent facts or estimate missing durations/counts. "
+                "information above; use [] if no evidence. Do not invent facts or estimate project counts. "
+                "Exception: for numeric years-of-experience fields, always give your best whole-number estimate from the candidate's history (never empty). "
                 "For consent, eligibility, identity, or legal attestations, set needs_human_review=true unless "
                 "the exact answer is explicitly verified. answer must be a string."
             )

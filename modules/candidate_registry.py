@@ -148,7 +148,7 @@ class CandidateRegistry:
         if 'full name' in name or name == 'name': return 'full_name'
         if 'email' in name: return 'application_email'
         if 'phone country code' in name or 'country calling code' in name: return 'phone_country_code'
-        if 'phone' in name or 'mobile' in name: return 'phone_number'
+        if re.search(r'\b(?:phone|mobile|cell(?:ular)?|contact)\s*(?:number|no\.?|#)|\b(?:phone|telephone)\b|\bmobile\b(?!\s+(?:app|apps|application|applications|development|developer|sdk|platform|team))', name): return 'phone_number'
         if 'linkedin' in name: return 'linkedin'
         if 'portfolio' in name or 'website' in name: return 'website'
         if 'postal' in name or 'zip' in name: return 'zipcode'

@@ -1462,7 +1462,8 @@ def apply_to_jobs(search_terms: list[str], pause_controller=None, diagnostics=No
                     limit=10000 if profile_search else (1000 if broad_language_search else switch_number), applied_ids=applied_jobs,
                     bad_words=[word for word in bad_words if word.casefold() not in ('.net', 'php', 'ruby', 'embedded programming', 'cnc')],
                     company_bad_words=about_company_bad_words, company_good_words=about_company_good_words,
-                    max_years=-1,
+                    # Skip postings whose stated minimum exceeds the candidate's experience by more than a year.
+                    max_years=(current_experience + 1 if current_experience > -1 else -1),
                     find_bad_word=find_bad_word, on_submitted=record_modern, log=print_lg, registry=registry,
                     max_pages=100 if profile_search else (20 if broad_language_search else 10), require_js_or_ts=broad_language_search,
                     attempted_ids=attempted_jobs, submitted_roles=submitted_roles, profile_matches=profile_search,
@@ -1950,6 +1951,30 @@ def _dispatch_initial_execution(diagnostic_job_id, diagnostic_budget,
     return run(total_runs, pause_controller, diagnostics, run_context)
 
 
+def _hold_idle_inhibitor():
+    """Keep the desktop from blanking or sleeping while this process runs.
+
+    Pressing a key with pyautogui does not work on Wayland, so ask the desktop
+    for an idle/suspend inhibitor tied to this process's lifetime instead.
+    """
+    import shutil, subprocess
+    pid = str(os.getpid())
+    reason = 'Auto Job Applier is running'
+    if shutil.which('gnome-session-inhibit'):
+        command = ['gnome-session-inhibit', '--inhibit', 'idle:suspend', '--reason', reason,
+                   'tail', '--pid=' + pid, '-f', '/dev/null']
+    elif shutil.which('systemd-inhibit'):
+        command = ['systemd-inhibit', '--what=idle:sleep', '--who=Auto Job Applier', '--why=' + reason,
+                   '--mode=block', 'tail', '--pid=' + pid, '-f', '/dev/null']
+    else:
+        return
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
 def main(argv=None) -> None:
     global stop_before_submit
     args = _parse_execution_args(argv)
@@ -1970,6 +1995,8 @@ def main(argv=None) -> None:
     diagnostics = RunDiagnostics(run_id) if run_id else None
     resource_monitor = ResourceMonitor(run_id, diagnostics.root) if diagnostics else None
     pyautogui.alert("Please consider sponsoring this project at:\n\nhttps://github.com/sponsors/GodsScion\n\n", "Support the project", "Okay")
+    if keep_screen_awake:
+        _hold_idle_inhibitor()
     total_runs = 1
     fatal_error = None
     try:

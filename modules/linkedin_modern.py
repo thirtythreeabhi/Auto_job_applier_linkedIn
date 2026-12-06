@@ -5,6 +5,7 @@ This adapter uses accessible names rather than LinkedIn's generated CSS classes.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -54,6 +55,69 @@ def _resolved_selected_job_id(driver, hinted_id, previous_id, was_selected):
     if not hinted_id and not was_selected and current_id == previous_id:
         return False
     return current_id
+
+
+# Case-insensitive and tolerant of h1-h3 or nested spans in LinkedIn's heading markup.
+_ABOUT_JOB_XPATH = (
+    "//*[self::h1 or self::h2 or self::h3]"
+    "[contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'about the job')]")
+
+
+class LowMemoryStop(Exception):
+    """System memory is nearly exhausted; stop before the desktop freezes."""
+
+
+def _memory_snapshot_mb():
+    """Return (available RAM MB, free swap MB) from /proc/meminfo, or None if unreadable."""
+    try:
+        values = {}
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            key, _, rest = line.partition(':')
+            values[key] = int(rest.split()[0]) / 1024
+        return values['MemAvailable'], values.get('SwapFree', 0.0)
+    except Exception:
+        return None
+
+
+def _wait_for_memory(log, min_available_mb=1200, min_swap_free_mb=512, patience_seconds=90):
+    """Pause, then stop, when RAM and swap are both nearly exhausted.
+
+    Linux thrashes and freezes the whole desktop once swap is full, so stopping
+    the bot early is far safer than letting it continue.
+    """
+    deadline = time.time() + patience_seconds
+    warned = False
+    while True:
+        snapshot = _memory_snapshot_mb()
+        if snapshot is None or snapshot[0] >= min_available_mb or snapshot[1] >= min_swap_free_mb:
+            return
+        if not warned:
+            log(f'Low memory ({snapshot[0]:.0f} MB RAM available, {snapshot[1]:.0f} MB swap free); '
+                f'pausing up to {patience_seconds}s for it to recover.')
+            warned = True
+        if time.time() >= deadline:
+            raise LowMemoryStop(
+                f'Stopped to protect your computer: only {snapshot[0]:.0f} MB RAM and '
+                f'{snapshot[1]:.0f} MB swap were free. Close other apps or unload extra Ollama models.')
+        time.sleep(5)
+
+
+_TITLE_STACK_TERMS = (
+    r'java', r'spring(?: boot)?', r'\.net', r'dot ?net', r'c#', r'golang', r'php', r'ruby', r'rails', r'scala',
+    r'kotlin', r'swift', r'android', r'ios', r'flutter', r'angular', r'salesforce', r'sap', r'mainframe', r'cobol',
+    r'perl', r'rust', r'c\+\+', r'devops', r'sre', r'data engineer', r'machine learning engineer',
+)
+
+
+def _title_names_unlisted_stack(title, candidate_context):
+    """Return the language/framework named in the title that the candidate's context never mentions."""
+    folded_context = str(candidate_context or '').casefold()
+    for term in _TITLE_STACK_TERMS:
+        if re.search(rf'(?<![a-z0-9]){term}(?![a-z0-9+#])', str(title or ''), re.I) or \
+                (term == r'golang' and re.search(r'\bGo\b', str(title or ''))):
+            if not re.search(rf'(?<![a-z0-9]){term}(?![a-z0-9+#])', folded_context):
+                return term.replace('\\', '')
+    return None
 
 
 def _visible_apply_buttons(driver):
@@ -338,14 +402,16 @@ def _cleanup_dialog_state(driver):
     dialogs = [d for d in driver.find_elements(By.CSS_SELECTOR, 'dialog[open], [role="dialog"]')
                if d.is_displayed()]
     application_modal = _modal(driver)
-    save_prompts, application_dialogs, unknown = [], [], []
+    save_prompts, application_dialogs, unknown, safety_reminders = [], [], [], []
     for dialog in dialogs:
         if dialog is application_modal:
             continue
         try:
             headings = [h.text.strip() for h in dialog.find_elements(By.CSS_SELECTOR, 'h1,h2,h3')]
             text = ' '.join(headings) + ' ' + (getattr(dialog, 'text', '') or '')
-            if 'save this application' in text.casefold():
+            if 'job search safety reminder' in text.casefold():
+                safety_reminders.append(dialog)
+            elif 'save this application' in text.casefold():
                 save_prompts.append(dialog)
             elif text.strip().casefold().startswith('apply to '):
                 # Some drivers return a new wrapper for the same modal.
@@ -360,7 +426,7 @@ def _cleanup_dialog_state(driver):
         if application_dialogs and application_modal is None and not unknown:
             unknown.extend(application_dialogs)
     return {'application_modal': application_modal, 'application_dialogs': application_dialogs,
-            'save_prompts': save_prompts,
+            'save_prompts': save_prompts, 'safety_reminders': safety_reminders,
             'unknown_dialogs': unknown, 'visible_dialogs': dialogs}
 
 
@@ -387,6 +453,10 @@ def _cleanup_incomplete(driver, audit, reason, state, *, cause=None, operation='
     _set_attempt_diagnostic_context(audit, 'CLEANING_UP', operation,
         locator_strategy='css selector', selector='dialog[open], [role="dialog"]',
         observation={'reason': reason, 'cleanup_complete': False, **observation})
+    try:
+        print('[CLEANUP_DIAGNOSTIC] ' + reason + ' | ' + json.dumps(observation, ensure_ascii=False)[:1500], flush=True)
+    except Exception:
+        pass
     error = ApplicationCleanupIncomplete(reason)
     _record_attempt_exception(audit, driver, error)
     if cause is not None:
@@ -533,7 +603,7 @@ def _answer_for(label, profile, questions, email, registry=None):
     if 'last name' in name or 'surname' in name:
         return ' '.join(str(profile.get(k, '')).strip() for k in ('middle_name', 'last_name')).strip()
     if 'email' in name: return email
-    if 'phone' in name or 'mobile' in name: return profile.get('phone_number')
+    if re.search(r'\b(?:phone|mobile|cell(?:ular)?|contact)\s*(?:number|no\.?|#)|\b(?:phone|telephone)\b|\bmobile\b(?!\s+(?:app|apps|application|applications|development|developer|sdk|platform|team))', name): return profile.get('phone_number')
     if 'linkedin' in name: return questions.get('linkedIn')
     if 'portfolio' in name or 'website' in name: return questions.get('website')
     if 'postal' in name or 'zip' in name: return profile.get('zipcode')
@@ -792,12 +862,24 @@ def _fill_city_typeahead(driver, modal, field, profile, audit=None, page=None):
         _click(driver, choice)
         modal, field = _reacquire_scalar_field(driver, descriptor, page)
         actual = (field.get_attribute('value') or '').strip()
-        if actual.casefold() != city.casefold():
+        # LinkedIn fills the full suggestion ("New Delhi, Delhi, India"); the first
+        # comma-separated part must still be the configured city.
+        if (actual.casefold() != city.casefold()
+                and actual.split(',')[0].strip().casefold() != city.casefold()):
             raise CannotCompleteApplication('Could not verify selected LinkedIn location value.')
         _verify_browser_acceptance(driver, field, descriptor['label'])
         if tracked_value is not None:
             tracked_value['browser_validated'] = True
     except TimeoutException as error:
+        try:
+            m = _modal(driver)
+            options = [e.text.strip()[:80] for e in (m.find_elements(By.XPATH, './/*[@role="option"]') if m else [])
+                       if e.is_displayed()][:8]
+            print('[LOCATION_DIAGNOSTIC] city=' + city + ' typed_value=' +
+                  repr((field.get_attribute('value') or '')[:60]) + ' options=' +
+                  json.dumps(options, ensure_ascii=False), flush=True)
+        except Exception:
+            pass
         raise CannotCompleteApplication(f'Could not select a LinkedIn location for {city}.') from error
 
 
@@ -956,6 +1038,13 @@ def _cleanup_unverified_automation_values(driver, audit):
         item['cleanup_verified'] = True
 
 
+def _is_benign_notice(text):
+    """True for LinkedIn success banners that appear in the same alert region as errors."""
+    folded = str(text or '').casefold()
+    return bool(re.search(r'successfully saved|view in-progress applications|answers (?:were|have been) saved',
+                          folded)) and not re.search(r'required|invalid|error|please enter|must', folded)
+
+
 def _validate_page_before_next(driver, modal, audit, page):
     """Stop before navigation unless the current page and all bot values are accepted."""
     try:
@@ -978,7 +1067,21 @@ def _validate_page_before_next(driver, modal, audit, page):
         except Exception:
             raise CannotCompleteApplication('Could not verify current page browser validation.') from error
         state = {'invalid': invalid, 'errors': alerts}
+    if isinstance(state, dict) and state.get('errors'):
+        # LinkedIn's autosave toast ("Your answers were successfully saved. View
+        # in-progress applications") is an alert, not a validation error.
+        state['errors'] = [e for e in state['errors'] if not _is_benign_notice(e)]
     if not isinstance(state, dict) or state.get('invalid') or state.get('errors'):
+        try:
+            # Field labels and LinkedIn's error text only; never entered values.
+            if isinstance(state, dict):
+                invalid = [{'label': str(i.get('label'))[:120], 'message': str(i.get('message'))[:120]}
+                           for i in state.get('invalid') or [] if isinstance(i, dict)]
+                print('[VALIDATION_DIAGNOSTIC] invalid=' + json.dumps(invalid, ensure_ascii=False) +
+                      ' errors=' + json.dumps([str(e)[:160] for e in state.get('errors') or []],
+                                              ensure_ascii=False), flush=True)
+        except Exception:
+            pass
         raise CannotCompleteApplication('Current page has browser validation errors; refusing to advance.')
     for item in getattr(audit, 'automation_answer_values', []):
         if item.get('page') != page:
@@ -993,7 +1096,11 @@ def _validate_page_before_next(driver, modal, audit, page):
         else:
             _modal_now, field = _reacquire_scalar_field(driver, item['descriptor'], page)
             actual = _field_value(field).strip()
-        if actual.casefold() != item['intended'].strip().casefold():
+        intended = item['intended'].strip().casefold()
+        # A location typeahead expands "New Delhi" to "New Delhi, Delhi, India" once a
+        # suggestion is chosen; that is the same value, not a change.
+        if (actual.casefold() != intended
+                and actual.split(',')[0].strip().casefold() != intended):
             raise CannotCompleteApplication('A bot-entered value changed after validation; refusing to advance.')
 
 
@@ -1846,6 +1953,16 @@ def _dismiss(driver, audit=None, cleanup_reason='application cleanup'):
         incomplete = ApplicationCleanupIncomplete('Could not inspect dialogs safely; leaving the browser open.')
         _record_attempt_exception(audit, driver, incomplete)
         raise incomplete from error
+    if state.get('safety_reminders'):
+        for reminder in state['safety_reminders']:
+            try:
+                closers = [b for b in reminder.find_elements(By.XPATH, './/button[@aria-label="Dismiss"]')
+                           if b.is_displayed() and b.is_enabled()]
+                if len(closers) == 1:
+                    _click(driver, closers[0])
+            except Exception:
+                pass
+        state = _cleanup_dialog_state(driver)
     if state['unknown_dialogs'] or len(state['save_prompts']) > 1:
         _cleanup_incomplete(driver, audit,
             'An unknown or ambiguous dialog blocks safe application cleanup; leaving the browser open.',
@@ -1871,6 +1988,21 @@ def _dismiss(driver, audit=None, cleanup_reason='application cleanup'):
                     if button.is_displayed() and button.is_enabled()
                     and re.fullmatch(r'(?:dismiss|close)(?: dialog| modal)?',
                                      (button.get_attribute('aria-label') or '').strip(), re.I)]
+    if modal and len(controls) > 1:
+        # LinkedIn can show a notification banner inside the dialog with its own
+        # "Dismiss" button. The modal's close control is the one in its header, which
+        # is the topmost; ignore banner/alert controls and pick it only if unambiguous.
+        def in_banner(button):
+            return bool(button.find_elements(
+                By.XPATH, 'ancestor::*[@role="alert" or @role="status" or @aria-live '
+                          'or contains(@class,"toast") or contains(@class,"notification")]'))
+        candidates = [b for b in controls if not in_banner(b)]
+        if len(candidates) != 1:
+            tops = sorted(controls, key=lambda b: b.location['y'])
+            if len(tops) >= 2 and tops[1].location['y'] - tops[0].location['y'] > 40:
+                candidates = [tops[0]]
+        if len(candidates) == 1:
+            controls = candidates
     if len(controls) != 1:
         state = _cleanup_dialog_state(driver)
         _cleanup_incomplete(driver, audit,
@@ -1975,6 +2107,12 @@ def _apply_current_job(driver, profile, questions, email, resume_path, dry_run, 
             modal = _modal(d)
             if modal and _progress(modal):
                 return True
+            # Some forms show no "N / M pages" counter; a visible step button also
+            # means the application form is ready to fill.
+            if modal and any(b.is_displayed() and b.text.strip().casefold() in
+                             ('next', 'review', 'submit application')
+                             for b in modal.find_elements(By.TAG_NAME, 'button')):
+                return True
             # LinkedIn job search safety reminder
             dialogs = d.find_elements(
                 By.CSS_SELECTOR, 'dialog[open], [role="dialog"]'
@@ -1985,10 +2123,12 @@ def _apply_current_job(driver, profile, questions, email, resume_path, dry_run, 
                 if 'job search safety reminder' not in dialog.text.casefold():
                     continue
                 buttons = [
-                    b for b in dialog.find_elements(By.TAG_NAME, 'button')
+                    b for b in dialog.find_elements(
+                        By.XPATH, './/button | .//a | .//*[@role="button"]')
                     if b.is_displayed()
                     and b.is_enabled()
-                    and b.text.strip().casefold() == 'continue applying'
+                    and ((b.text or '').strip().casefold() == 'continue applying'
+                         or (b.get_attribute('aria-label') or '').strip().casefold() == 'continue applying')
                 ]
                 if len(buttons) == 1:
                     _click(d, buttons[0])
@@ -2016,6 +2156,10 @@ def _apply_current_job(driver, profile, questions, email, resume_path, dry_run, 
                 snapshot = {'snapshot_error': type(snapshot_error).__name__}
             _set_attempt_diagnostic_context(audit, 'WAITING_FOR_MODAL',
                 'application modal not ready after wait', observation=snapshot)
+            try:
+                print('[MODAL_DIAGNOSTIC] ' + json.dumps(snapshot, ensure_ascii=False)[:1500], flush=True)
+            except Exception:
+                pass
             raise
         application_answer_cache = {}
         for _ in range(15):
@@ -2095,7 +2239,8 @@ def _apply_current_job(driver, profile, questions, email, resume_path, dry_run, 
                     _diagnostic_wait(driver, audit, 15, confirmed,
                         phase='VERIFYING_SUBMISSION', operation='wait for confirmation dialog',
                         predicate_name='visible open dialog text confirms application sent for expected company',
-                        locator_strategy='css selector', selector='dialog[open]', page=page)
+                        locator_strategy='css selector', selector='dialog[open]', page=page,
+                        ignored_exceptions=(StaleElementReferenceException,))
                 except TimeoutException as error:
                     _record_attempt_exception(audit, driver, error,
                                               phase='VERIFYING_SUBMISSION',
@@ -2565,12 +2710,20 @@ def run_search(driver, *, profile, questions, email, resume_path, dry_run, limit
                     }.get(block_source, 'A prior attempt is blocked by the retry policy.')
                     record_rejection(title, company, location, block_source, block_message, job_id)
                     continue
+                _wait_for_memory(log)
                 try:
                     heading = WebDriverWait(driver, 10).until(lambda d: next(
-                        (h for h in d.find_elements(By.XPATH, "//h2[normalize-space(.)='About the job']")
+                        (h for h in (d.find_elements(By.XPATH, "//h2[normalize-space(.)='About the job']")
+                                     or d.find_elements(By.XPATH, _ABOUT_JOB_XPATH))
                          if h.is_displayed()), False))
                     description = heading.find_element(By.XPATH, '../..').get_attribute('textContent') or ''
                 except TimeoutException:
+                    try:
+                        seen = [h.text.strip()[:40] for h in driver.find_elements(
+                            By.XPATH, '//h1|//h2|//h3') if h.is_displayed() and h.text.strip()][:12]
+                        log(f'No "About the job" heading found for {title}; visible headings: {seen}')
+                    except Exception:
+                        pass
                     record_rejection(title, company, location, 'DESCRIPTION_FILTER',
                                      'Job description is unavailable.', job_id); continue
                 if len(description.strip()) < 80:
@@ -2589,9 +2742,11 @@ def run_search(driver, *, profile, questions, email, resume_path, dry_run, limit
                     record_rejection(title, company, location, 'JOB_DESCRIPTION_FILTER',
                                      f'Job description matches configured exclusion {bad}.', job_id, description); continue
                 years = _required_years(description)
-                if not classifier_enabled and not require_js_or_ts and years and max_years >= 0 and max(years) > max_years:
+                # Applies whether or not the classifier is on: use the lowest stated minimum so a
+                # "1-3 years" or "2+ years" posting is kept but "3+/5+ years" is skipped.
+                if years and max_years >= 0 and min(years) > max_years:
                     record_rejection(title, company, location, 'EXPERIENCE_FILTER',
-                                     f'Posting requires {max(years)} years; configured maximum is {max_years}.',
+                                     f'Posting requires {min(years)} years; configured maximum is {max_years}.',
                                      job_id, description); continue
                 suitability_context = candidate_context
                 if classifier_enabled:
@@ -2619,6 +2774,16 @@ def run_search(driver, *, profile, questions, email, resume_path, dry_run, limit
                     if suitability.get('hard_blockers') and suitability['decision'] == 'APPLY':
                         suitability['decision'] = 'REVIEW'
                         override_reason = 'Reported hard blocker requires human review.'
+                    if (suitability['decision'] == 'REVIEW' and model_decision == 'REVIEW'
+                            and not suitability.get('failure_kind')
+                            and not suitability.get('hard_blockers')
+                            and (suitability.get('match_score') or 0) >= 70
+                            and not _title_names_unlisted_stack(title, candidate_context)):
+                        # A plausible fit with no reported hard blocker is applied to:
+                        # missing secondary skills or years alone must not stall the run.
+                        suitability['decision'] = 'APPLY'
+                        override_reason = ('REVIEW upgraded to APPLY: score '
+                                           f"{suitability.get('match_score')} with no hard blockers.")
                     final_decision = suitability['decision']
                     try:
                         _trace_final_classifier_decision(
