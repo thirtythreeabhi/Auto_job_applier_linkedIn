@@ -151,7 +151,9 @@ def _click_text(driver, modal, text):
 
 
 def _progress(modal):
-    match = re.search(r'\b(\d+)\s*/\s*(\d+)\s+pages\b', modal.text)
+    text = modal.text
+    match = (re.search(r'\b(\d+)\s*/\s*(\d+)\s+pages\b', text)
+             or re.search(r'\bpage\s+(\d+)\s+of\s+(\d+)\b', text, re.I))
     return int(match.group(1)) if match else None
 
 
@@ -1863,6 +1865,12 @@ def _dismiss(driver, audit=None, cleanup_reason='application cleanup'):
     controls = [button for button in (modal.find_elements(
         By.XPATH, './/button[@aria-label="Dismiss" or @aria-label="Close"]') if modal else [])
         if button.is_displayed() and button.is_enabled()]
+    if modal and len(controls) != 1:
+        # Tolerate wording/case variants such as "Dismiss dialog" or "Close".
+        controls = [button for button in modal.find_elements(By.TAG_NAME, 'button')
+                    if button.is_displayed() and button.is_enabled()
+                    and re.fullmatch(r'(?:dismiss|close)(?: dialog| modal)?',
+                                     (button.get_attribute('aria-label') or '').strip(), re.I)]
     if len(controls) != 1:
         state = _cleanup_dialog_state(driver)
         _cleanup_incomplete(driver, audit,
@@ -1987,11 +1995,28 @@ def _apply_current_job(driver, profile, questions, email, resume_path, dry_run, 
                     log('Dismissed LinkedIn job search safety reminder.')
                     return False
             return False
-        _diagnostic_wait(driver, audit, 15, application_ready,
-            phase='WAITING_FOR_MODAL', operation='wait for application modal and page indicator',
-            predicate_name='application_ready: visible Apply dialog with page indicator or actionable safety reminder',
-            locator_strategy='css selector', selector='dialog[open], [role="dialog"]',
-            ignored_exceptions=(StaleElementReferenceException,))
+        try:
+            _diagnostic_wait(driver, audit, 15, application_ready,
+                phase='WAITING_FOR_MODAL', operation='wait for application modal and page indicator',
+                predicate_name='application_ready: visible Apply dialog with page indicator or actionable safety reminder',
+                locator_strategy='css selector', selector='dialog[open], [role="dialog"]',
+                ignored_exceptions=(StaleElementReferenceException,))
+        except TimeoutException:
+            # Record what the dialog looked like so a changed LinkedIn layout
+            # can be diagnosed from the run log instead of guessed.
+            try:
+                snapshot = {'visible_dialogs': [{
+                    'text_head': (d.text or '')[:200], 'text_tail': (d.text or '')[-200:],
+                    'buttons': [{'text': (b.text or '').strip()[:60],
+                                 'aria_label': (b.get_attribute('aria-label') or '')[:60]}
+                                for b in d.find_elements(By.TAG_NAME, 'button') if b.is_displayed()][:15],
+                } for d in driver.find_elements(By.CSS_SELECTOR, 'dialog[open], [role="dialog"]')
+                    if d.is_displayed()][:3]}
+            except Exception as snapshot_error:
+                snapshot = {'snapshot_error': type(snapshot_error).__name__}
+            _set_attempt_diagnostic_context(audit, 'WAITING_FOR_MODAL',
+                'application modal not ready after wait', observation=snapshot)
+            raise
         application_answer_cache = {}
         for _ in range(15):
             _set_attempt_diagnostic_context(audit, 'INSPECTING_FORM', 'inspect current form page')

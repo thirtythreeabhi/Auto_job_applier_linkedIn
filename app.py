@@ -1,23 +1,3 @@
-'''
-Author:     Sai Vignesh Golla
-License:    MIT License
-            https://opensource.org/license/mit
-GitHub:     https://github.com/GodsScion/Auto_job_applier_linkedIn
-
-Local "control panel" web app. It lets a non-technical person configure and run
-the tool from a browser instead of editing Python files and using a terminal.
-
-IMPORTANT - how configuration works:
-  * This app reads/writes ONLY `user_config.json` at the project root.
-  * It NEVER edits the config/*.py files.
-  * The config/*.py modules load user_config.json over their built-in defaults
-    (see config/_overrides.py), so saving here changes the tool's behaviour
-    while leaving the classic "edit the .py files" workflow intact. With no
-    user_config.json present the tool behaves exactly as it always has.
-
-SECURITY: this app handles LinkedIn credentials, so it binds to 127.0.0.1 only
-(never 0.0.0.0) and runs with debug OFF. Do not change these.
-'''
 
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS

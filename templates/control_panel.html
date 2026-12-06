@@ -191,6 +191,14 @@
         .dot { width: 12px; height: 12px; border-radius: 50%; background: #cbd2dc; flex: none; }
         .dot.on { background: var(--ok); box-shadow: 0 0 0 4px rgba(22,163,74,.15); }
         .run-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+        .recent-run { margin: 6px 0; padding: 4px 8px; border-left: 3px solid var(--line); }
+        .recent-run a { color: var(--ink); }
+        .recent-run.completed { border-left-color: #16a34a; }
+        .recent-run.completed a { color: #15803d; }
+        .recent-run.failed { border-left-color: #dc2626; }
+        .recent-run.failed a { color: #b91c1c; }
+        .recent-run.stopped { border-left-color: #d97706; }
+        .recent-run.stopped a { color: #b45309; }
         .log {
             background: #0f172a;
             color: #e2e8f0;
@@ -528,11 +536,17 @@
             updateModelLists();
             applyAiState();
 
-            showTab(SCHEMA.length ? SCHEMA[0].section : 'Run');
+            var defaultTab = SCHEMA.length ? SCHEMA[0].section : 'Run';
+            var savedTab = null;
+            try { savedTab = localStorage.getItem('autoJobApplier.activeTab'); } catch (e) {}
+            var savedTabExists = savedTab && Array.prototype.some.call(
+                document.querySelectorAll('#tabs button'), function (button) { return button.dataset.tab === savedTab; });
+            showTab(savedTabExists ? savedTab : defaultTab);
         }
 
         function showTab(name) {
             activeTab = name;
+            try { localStorage.setItem('autoJobApplier.activeTab', name); } catch (e) {}
             document.querySelectorAll('#tabs button').forEach(function (b) {
                 b.classList.toggle('active', b.dataset.tab === name);
             });
@@ -1267,9 +1281,21 @@
                 holder.appendChild(el('h3', { text: 'Recent runs' }));
                 var list = el('ul', {});
                 recent.forEach(function (item) {
-                    var label = (item.started_at || 'Unknown start') + ' · ' + item.status +
+                    var statusClass = ['completed', 'failed', 'stopped'].indexOf(item.status) !== -1
+                        ? item.status : 'other';
+                    var startedAt = 'Unknown start';
+                    if (item.started_at) {
+                        var startedDate = new Date(item.started_at);
+                        if (!isNaN(startedDate.getTime())) {
+                            startedAt = new Intl.DateTimeFormat('en-IN', {
+                                timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+                                hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+                            }).format(startedDate) + ' IST';
+                        }
+                    }
+                    var label = startedAt + ' · ' + item.status +
                         (item.reason_code ? ' · ' + item.reason_code : '');
-                    list.appendChild(el('li', {}, [el('a', {
+                    list.appendChild(el('li', { class: 'recent-run ' + statusClass }, [el('a', {
                         href: '/api/runs/' + encodeURIComponent(item.run_id),
                         target: '_blank', rel: 'noopener', text: label
                     })]));

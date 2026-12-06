@@ -100,6 +100,10 @@ class CandidateRegistry:
         has_duration = any(x in name for x in ('year', 'month', 'tenure'))
         has_experience = any(x in name for x in ('experience', 'work', 'using', 'used', 'tenure'))
         if has_duration and has_experience:
+            # "Frontend and backend" / "web applications" describes full-stack work.
+            if (re.search(r'\bfront\s*end\b', name) and re.search(r'\bback\s*end\b', name)
+                    and not re.search(r'\b(?:java|python|react|node|angular|ruby|php|golang|dotnet|aspnet)\b', name)):
+                return 'fullstack_experience_years'
             if re.search(r'\b(?:and|or)\b|[,/]', str(question).casefold()):
                 if 'nextjs' in compact and 'react' in name: return 'nextjs_experience_years'
                 return None
@@ -118,6 +122,9 @@ class CandidateRegistry:
             if re.search(r'\bcursor\b|\bclaude\b|ai assisted coding|ai driven development|ai coding assistant', name): return 'ai_coding_assistant_experience_years'
             if re.search(r'\bgen\s*ai\b|\bgenerative ai\b|\bgenerative artificial intelligence\b|\bllm\b|\brag\b|\bretrieval augmented generation\b', name): return 'generative_ai_experience_years'
             if 'postgresql' in compact or re.search(r'\bpostgres\b', name): return 'postgresql_experience_years'
+            # Generic "Databases"/"SQL" questions use the user's saved PostgreSQL
+            # duration (their only verified relational-database figure).
+            if re.search(r'\bdatabases?\b|\bsql\b|\brdbms\b', name): return 'postgresql_experience_years'
             if 'fullstack' in compact or 'full stack' in name: return 'fullstack_experience_years'
             if ('reactjs' in compact or re.search(r'\breact\b', name)) and 'native' not in name:
                 return 'reactjs_experience_years'
